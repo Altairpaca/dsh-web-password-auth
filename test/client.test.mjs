@@ -23,14 +23,8 @@ import ReactDOMServer from 'react-dom/server'
 function loadClientModule() {
   const code = readFileSync(new URL('../lib/client.js', import.meta.url), 'utf8')
   const loaders = []
-  const styles = []
   const sandbox = {
     window: { __ModuleLoader__: { load: entry => loaders.push(entry) } },
-    document: {
-      querySelector: () => null,
-      createElement: () => ({ dataset: {}, textContent: '' }),
-      head: { appendChild: element => styles.push(element) },
-    },
     fetch: async () => ({ status: 200, json: async () => ({ ok: true }) }),
     console,
   }
@@ -42,7 +36,8 @@ function loadClientModule() {
     if (name === 'react') return react
     throw new Error(`unexpected require: ${name}`)
   })
-  exported.__styles = styles
+  // 样式由 Web 渲染器从注册项 `meta.stylesheets` 安装，不再自己动 DOM。
+  exported.__meta = typeof loaders[0].meta === 'function' ? loaders[0].meta() : undefined
   return exported
 }
 
@@ -75,7 +70,11 @@ test('模块导出与注册面', () => {
   assert.equal(typeof clientModule.apply, 'function')
   assert.equal(typeof clientModule.SecuritySection, 'function')
   assert.equal(typeof clientModule.SecurityView, 'function')
-  assert.ok(clientModule.__styles.length === 1, '样式应注入一次')
+  const stylesheet = clientModule.__meta?.stylesheets?.['client.css']
+  assert.ok(stylesheet, '注册项应声明 client.css')
+  const css = stylesheet.text({ asset: reference => reference })
+  assert.match(css, /\.wpa_page\{/, '样式元数据应包含面板样式')
+  assert.match(css, /--dsw-alias-/, '样式必须使用宿主主题 token')
 })
 
 test('load 的 id 等于插件包名', () => {

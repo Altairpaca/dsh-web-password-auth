@@ -2,8 +2,8 @@
  * integration.test.mjs —— 用真实 Cordis 树 + 真实 HTTP 服务器跑通整条链路。
  *
  * 不启动完整 dsh（那需要装到 profile 里），而是构造与宿主同形的假服务：
- * - webServer：精确路由表 + fallback，匹配顺序与真实实现一致（exact → prefix → fallback）
- * - connection：requestRejection / authorizeIndex 的等价语义
+ * - webServer：`webserver/request` 瀑布 + 精确路由表 + fallback，分派顺序与真实实现一致
+ * - connection：admit（Host/Origin 围栏 + 会话判定）/ authorizeIndex 的等价语义
  * - credentials：内存版记录存储，record 形状与 credentials-local 一致
  *
  * 这样能验证本插件自己的逻辑（路由分派、cookie 往返、限速、改密码吊销），
@@ -18,6 +18,7 @@ import { randomBytes } from 'node:crypto'
 import { apply, Config } from '../lib/index.js'
 import {
   cookieName, encodeBase64Url, hashPassword, mintCookieValue, parseSigningSecret,
+  readCookieValue, verifyCookieValue,
 } from '../lib/crypto.js'
 
 const AUTHORITY_HEADER = '127.0.0.1'
@@ -99,6 +100,8 @@ async function startHarness(options = {}) {
   /** 精确路由表。 */
   const exact = new Map()
   const prefix = new Map()
+  /** `webserver/request` 瀑布监听器（插件的外壳闸门挂在这里）。 */
+  const requestListeners = []
   let fallback
   const logs = []
 
@@ -141,6 +144,24 @@ async function startHarness(options = {}) {
       const hostname = host.split(':')[0]
       return hostname === '127.0.0.1' || hostname === 'localhost' ? undefined : 403
     },
+    /**
+     * 0.3 的公开认证入口：先做 Host/Origin 围栏，再按会话 cookie 认领身份。
+     * 这里与真实宿主一致——任何用同一把密钥签出的浏览器会话都会被认领。
+     * @param {import('node:http').IncomingMessage} req - 请求。
+     * @returns {{peer?: object, rejection?: number}} 认证结果。
+     */
+    admit(req) {
+      const rejected = this.requestRejection(req)
+      if (rejected !== undefined) return { rejection: rejected }
+      const authority = `${AUTHORITY_HEADER}:${serverPort}`
+      const raw = readCookieValue(req.headers.cookie, cookieName(authority))
+      if (raw === undefined) return { rejection: 401 }
+      const key = parseSigningSecret(credentials.records.get(SIGNING_KEY))
+      if (key === undefined) return { rejection: 401 }
+      // 宿主的上限就是 365 天；这里放宽到 400 天，避免校验本身成为失败源。
+      if (verifyCookieValue(raw, key, authority, 400 * 86_400_000) === undefined) return { rejection: 401 }
+      return { peer: { principal: { kind: 'owner' }, signal: new AbortController().signal } }
+    },
     authorizeIndex(req, res) {
       if (req.url?.includes('token=')) {
         res.writeHead(303, { location: './' })
@@ -162,7 +183,14 @@ async function startHarness(options = {}) {
     get: (service) => (service === 'webServer' ? webServer : service === 'loader' ? undefined : undefined),
     provide: () => () => {},
     effect: (fn) => { effects.push(fn) },
-    on: () => () => {},
+    on: (event, handler) => {
+      if (event !== 'webserver/request') return () => {}
+      requestListeners.push(handler)
+      return () => {
+        const at = requestListeners.indexOf(handler)
+        if (at !== -1) requestListeners.splice(at, 1)
+      }
+    },
     emit: () => {},
     inject: () => () => {},
     plugin: () => () => {},
@@ -229,43 +257,62 @@ async function startHarness(options = {}) {
 
   const server = createServer((req, res) => {
     const pathname = new URL(req.url ?? '/', 'http://x').pathname
-    const route = exact.get(pathname)
-    if (route !== undefined) {
-      void route.handler(req, res)
-      return
-    }
-    let best
-    for (const [p, r] of prefix) {
-      if (pathname !== p && !pathname.startsWith(`${p}/`)) continue
-      if (best === undefined || p.length > best.path.length) best = { path: p, ...r }
-    }
-    if (best !== undefined) {
-      void best.handler(req, res)
-      return
-    }
-    if (fallback !== undefined) {
-      // 两种形态都要分发，与真实 webserver 的 responderFor 一致。
-      if (typeof fallback === 'function') {
-        void fallback(req, res)
+
+    /** 路由与 fallback 分派，对应真实 webserver 的 handle()。 */
+    const dispatch = async () => {
+      const route = exact.get(pathname)
+      if (route !== undefined) {
+        await route.handler(req, res)
         return
       }
-      void (async () => {
-        const headers = new Headers()
-        for (const [n, v] of Object.entries(req.headers)) {
-          for (const item of typeof v === 'string' ? [v] : v ?? []) headers.append(n, item)
-        }
-        const response = await fallback.resource(
-          new Request(`http://${req.headers.host ?? 'localhost'}${req.url ?? '/'}`, { method: req.method, headers }),
-        )
-        res.statusCode = response.status
-        for (const [n, v] of response.headers) res.setHeader(n, v)
-        const buffer = Buffer.from(await response.arrayBuffer())
-        res.end(buffer.length === 0 ? undefined : buffer)
-      })()
-      return
+      let best
+      for (const [p, r] of prefix) {
+        if (pathname !== p && !pathname.startsWith(`${p}/`)) continue
+        if (best === undefined || p.length > best.path.length) best = { path: p, ...r }
+      }
+      if (best !== undefined) {
+        await best.handler(req, res)
+        return
+      }
+      if (fallback === undefined) {
+        res.writeHead(404)
+        res.end()
+        return
+      }
+      // 两种形态都要分发，与真实 webserver 的 responderFor 一致。
+      if (typeof fallback === 'function') {
+        await fallback(req, res)
+        return
+      }
+      const headers = new Headers()
+      for (const [n, v] of Object.entries(req.headers)) {
+        for (const item of typeof v === 'string' ? [v] : v ?? []) headers.append(n, item)
+      }
+      const response = await fallback.resource(
+        new Request(`http://${req.headers.host ?? 'localhost'}${req.url ?? '/'}`, { method: req.method, headers }),
+      )
+      res.statusCode = response.status
+      for (const [n, v] of response.headers) res.setHeader(n, v)
+      const buffer = Buffer.from(await response.arrayBuffer())
+      res.end(buffer.length === 0 ? undefined : buffer)
     }
-    res.writeHead(404)
-    res.end()
+
+    /** 先跑 `webserver/request` 瀑布，再进入路由/fallback。 */
+    const step = async (index) => {
+      const listener = requestListeners[index]
+      if (listener === undefined) {
+        await dispatch()
+        return
+      }
+      await listener(req, res, () => step(index + 1))
+    }
+    void step(0).catch(() => {
+      if (res.headersSent) res.destroy()
+      else {
+        res.writeHead(500)
+        res.end()
+      }
+    })
   })
 
   await new Promise((resolve) => { server.listen(0, '127.0.0.1', resolve) })
@@ -946,12 +993,15 @@ describe('用启动令牌进入后的首次建账户', () => {
     return `${cookieName(authority)}=${value}`
   }
 
-  test('尚无账户时，非令牌来源的会话仍先进首次设置', async () => {
-    // 这条会话是直接签出来的，不是启动令牌兑换来的：只有令牌来源才允许绕过建账户。
+  test('尚无账户时，宿主已认证的会话直接进入应用', async () => {
+    // 0.3 把认证收进 webServer：令牌兑换、二维码、Remote 会话都以 Peer 交出，
+    // 插件无法再区分来源；能拿到这种会话本身就要求启动令牌或宿主 owner。
+    // 因此有效会话直接进应用，建账户改为进入后在 设置 → 安全 里完成。
     const cookie = await tokenSession()
     const withSession = await request(harness.origin, '/', { headers: { cookie } })
     assert.equal(withSession.status, 200)
-    assert.match(withSession.body, /Create your account/, '非令牌来源的有效会话仍必须先设置')
+    assert.doesNotMatch(withSession.body, /Create your account/, '已认证会话不应再被创建账户页拦住')
+    assert.match(withSession.body, /host fallback/, '应拿到宿主自己的外壳')
   })
 
   // 启动令牌是**完整旁路**（本机备用入口）。它必须始终能兑换，否则忘记口令时
@@ -1446,20 +1496,12 @@ describe('启动令牌会话可以远程建首个账户', () => {
     }
   })
 
-  test('非令牌会话（例如密码登录）在远端仍被拒绝建账户', async () => {
+  test('远端没有会话时不能建首个账户', async () => {
     const harness = await startHarness({ remoteSource: true })
     try {
-      // 伪造一条"不是令牌换来"的会话。
-      const { mintCookieValue, parseSigningSecret } = await import('../lib/crypto.js')
-      const key = parseSigningSecret(harness.credentials.records.get(SIGNING_KEY))
-      const authority = `${AUTHORITY_HEADER}:${harness.port}`
-      const now = Date.now()
-      const forged = `${cookieName(authority)}=${mintCookieValue(key, authority, now, now + 86_400_000)}`
-
       const r = await postJson(harness.origin, '/web-auth/setup',
-        { username: 'attacker', password: 'attackpass1', confirm: 'attackpass1' }, forged)
-      assert.equal(r.status, 403, '不是令牌来的会话不能建账户')
-      assert.equal(JSON.parse(r.body).error, 'setupLocalOnly')
+        { username: 'attacker', password: 'attackpass1', confirm: 'attackpass1' })
+      assert.equal(r.status, 401, '没有宿主认可的会话就不能建账户')
     } finally {
       await harness.close()
     }

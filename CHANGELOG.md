@@ -1,5 +1,26 @@
 # Changelog
 
+## 0.9.0
+
+Requires DSH 0.3, where request admission and the root page moved. This release supports 0.3
+only; 0.2.x keeps using 0.8.3.
+
+- **The shell is intercepted before routing.** 0.3's `remote-connection` registers an exact
+  `/` route for token and QR sign-in, and two exact routes for the same path cannot coexist.
+  The plugin now handles `GET`/`HEAD` `/` and `/index.html` in the `webserver/request`
+  waterfall, and passes `?token=` / `?login=` through to the Host.
+- **Fence and admission come from `connection.admit`.** `connection.requestRejection` no
+  longer exists; `admit` returns the same Host/Origin verdict plus the admitted owner Peer.
+  The plugin also injects `connection.authentication`, which the call needs to reach the
+  provider registry through this plugin's context.
+- **The page comes from `webServer.readResource`.** The fallback seat became private in
+  0.3, so an authenticated page previously answered `500`. `readResource(request, peer)`
+  resolves `/` and `index.html` with the admitted Peer.
+- **The settings stylesheet is module metadata.** `meta.stylesheets` lets the Web renderer
+  install and remove it with the module record; the hand-created `<style>` no longer leaks
+  across reloads.
+- Tests updated for the 0.3 host shape: request waterfall, `admit`, and no public fallback.
+
 ## 0.8.3
 
 Fixes **"signing in always shows the bare text `forbidden`"**: the login page blocked its own

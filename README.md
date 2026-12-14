@@ -20,7 +20,7 @@ Optional TOTP two-factor authentication.
 From the npm registry:
 
 ```sh
-dsh plugin --profile web add dsh-web-password-auth@0.8.0
+dsh plugin --profile web add dsh-web-password-auth@0.9.0
 # then restart dsh --profile web
 ```
 
@@ -42,19 +42,8 @@ cookies the Host rejects — sign-in would look successful and then fail on ever
 The Host caps cookie lifetime with `cookieMaxAgeDays` (default 30). This plugin's
 `sessionDays` must stay **at or under** that cap, or the Host rejects the cookie with 401.
 To get year-long sessions, raise the cap in your profile patch
-(`$DSH_HOME/profiles/web/cordis.patch.yml`):
-
-```yaml
-- id: connection
-  config:
-    # A patch replaces the whole config, so restate every key the row needs.
-    trustedHosts: !!js ctx.webStartup.trustedHosts
-    cookieMaxAgeDays: 365
-```
-
-Hosts newer than `0.2.2-rc.3` enforce the cap on a **separate `authentication-token` row**
-(default 30) and ignore `connection.cookieMaxAgeDays` for this purpose, so raise that row
-too — this plugin's own bundle patch already does:
+(`$DSH_HOME/profiles/web/cordis.patch.yml`). DSH 0.3 keeps it on the
+`authentication-token` row, which this plugin's own bundle patch already raises:
 
 ```yaml
 - id: authentication-token
@@ -79,35 +68,28 @@ missing entry shows up as a shorter session (never as an unusable cookie).
 
 ## Host compatibility
 
-The plugin never reads the frontend dist, never renders the index, and never claims the
-`webServer` fallback seat. It registers two exact routes (`/` and `/index.html`), checks the
-session, and hands an authenticated request to whichever fallback the Host installed.
+Requires DSH 0.3 (`engines.dsh: ^0.3.0-alpha.1`). DSH 0.2.x is served by 0.8.3.
 
-Both fallback shapes the Host has shipped are supported:
+0.3 moved request admission into `webServer` and gave the root path a new owner, so this
+release attaches at the public extension points that still exist:
 
-| Host | Fallback type | Handled by |
-|---|---|---|
-| up to `0.2.1` | `(req, res) => void` | called directly |
-| `0.2.2` and later | `{ resource(request, peer) }` returning a Fetch `Response` | request built, the admitted peer forwarded, response written back |
+- **`webserver/request` waterfall.** `remote-connection` registers an exact `/` route for
+  token and QR sign-in, and two exact routes for the same path cannot coexist. The plugin
+  therefore handles `GET`/`HEAD` `/` and `/index.html` before routing, and passes
+  `?token=` / `?login=` requests through to the Host unchanged.
+- **`connection.admit(request)`.** The public form of the admission the Host applies to
+  its own routes: Host/Origin fence first, then every authentication provider. A `403`
+  closes the request; an admitted owner Peer lets the plugin continue. The plugin injects
+  `connection.authentication` as well, because the call reaches the provider registry
+  through this plugin's context.
+- **`webServer.readResource(request, peer)`.** The fallback seat is no longer publicly
+  readable. This method resolves the responder for a path (`/` reaches
+  `remote-connection`'s root resource, which reads `index.html`) and forwards the Peer.
 
-Hosts newer than `0.2.2-rc.3` moved request admission into `webServer` and changed three
-things this plugin depends on, so 0.8.1 detects them instead of assuming the old shapes:
+The plugin's own pages (`/login`, `/setup`, `/logout`, `/web-auth/*`) are exact
+`anonymous` routes; every one of them decides authentication itself.
 
-- **Named routes default to `required`.** A route without an `auth` policy is answered
-  `401 unauthorized` before its handler runs. The plugin therefore registers its own pages
-  as `anonymous` (it authenticates every request itself) and only asks the Host for a Peer
-  on the shell routes, where one exists.
-- **`connection.requestRejection` was removed.** It is feature-detected; the Host/Origin
-  fence now lives in admission.
-- **`frontend-static` renders with `peer.signal`.** An authenticated request must hand the
-  admitted Peer to the fallback, or rendering throws.
-
-Older Hosts ignore all three adaptations, so one build runs on both.
-
-`set-cookie` is appended rather than overwritten, so launch-token exchange keeps every cookie
-it returns. Old and new Hosts run the same build.
-
-If the Host registered no fallback at all, an authenticated request receives a readable 500.
+If no Host page resource is reachable, an authenticated request receives a readable 500.
 The plugin fails closed: it never releases the shell unguarded.
 
 ## Where the password is stored
@@ -223,12 +205,12 @@ payload", and the signing key is a persistent credential record. This plugin
 activates after `dsh-client-connection`, reads the same key, and mints its own
 cookies. Three public extension points are enough:
 
-1. `webServer.register({ kind: 'exact' })` — exact routes match before the fallback,
-   so `/` and `/index.html` can be served by this plugin instead of the Host's
-   plain-text 401.
-2. `connection.requestRejection()` — reusable Host/Origin fence (DNS-rebinding and
-   cross-site defence), combined with this plugin's own cookie check.
-3. `webServer.renderIndex()` — renders the boot injections into `index.html`.
+1. `webserver/request` — intercept `/` and `/index.html` before routing, so the
+   password page reaches an unauthenticated visitor.
+2. `connection.admit()` — the Host/Origin fence (DNS-rebinding and cross-site
+   defence) plus the authentication providers, returning the owner Peer.
+3. `webServer.readResource(request, peer)` — serve the Host's own page for that Peer
+   without reading the dist or rendering the index here.
 
 Nothing in `packages/` changes, so upgrading the Harness cannot conflict with this
 plugin's source. A change to the Host cookie format *would* break it; the plugin
@@ -253,12 +235,12 @@ expected shape.
 node --test "test/*.test.mjs"
 ```
 
-121 cases: cookie round-trip and rejection paths, scrypt, TOTP against the RFC 6238
+122 cases: cookie round-trip and rejection paths, scrypt, TOTP against the RFC 6238
 vectors, the bootstrap flow, sign-in, rate limiting, password change, two-factor
 enrolment and replay rejection, Chinese localisation, and HTTP method handling.
 
 `test/integration.test.mjs` builds a minimal Cordis-shaped harness (a real HTTP
-server with the same route precedence) rather than booting the whole Harness, so it
+server with the same request waterfall and route precedence) rather than booting the whole Harness, so it
 runs without an installed profile. `node_modules/@deepseek-ai/schemastery` in the
 test tree is a **local stub** covering only the schema surface this plugin declares;
 the real package comes from npm at install time.
